@@ -86,9 +86,12 @@ def main():
 
     # --- 1b. sliding keeps the span, and so the size ------------------------
     # The whole point of a slide is that only the position changes, so the
-    # export size the user has dialled in survives it.
+    # export size the user has dialled in survives it. A tight target, so the
+    # budget sets the size: under a roomy one the size follows how busy the
+    # source is in the new range, which is meant to change.
     project.set_in(2.0)
     project.set_out(5.0)
+    project.settings.target_mb = 2.0
     span = project.duration
     before = project.estimate()["bytes"]
 
@@ -101,6 +104,7 @@ def main():
         failures.append("T1b slide did not move the in-point")
     if abs(project.estimate()["bytes"] - before) > 1024:
         failures.append("T1b slide changed the estimated size")
+    project.settings.target_mb = 11.5
 
     # Both ends must clamp the move, not squash the span.
     project.slide_selection(-999)
@@ -207,7 +211,7 @@ def main():
           f"{estimator.fmt_size(est['bytes'])} @ "
           f"{estimator.fmt_bitrate(est['bitrate'])}")
     # The target is a ceiling: never exceed it, and never exceed what the
-    # footage actually needs to look transparent.
+    # footage needs to keep the source's quality.
     if est["bytes"] > 11.5 * estimator.MB * 1.02:
         failures.append("T2 estimate exceeds the target ceiling")
     if est["bytes"] > est["quality_bytes"] * 1.02:
@@ -229,12 +233,14 @@ def main():
     # The export size is always the target, so the panel headlines what the
     # cut NEEDS at full quality - that is what must move as you drag.
     project.settings.max_width = 1920
+    # Fractions of the clip, so every step is a real, shorter selection
+    # whatever the clip's length (fixed 12/8 s outs collapse on an 8 s clip).
     needs = []
-    for out in (12.0, 8.0, 4.0, 2.0):
+    for frac in (1.0, 0.75, 0.5, 0.25):
         project.set_in(0.0)
-        project.set_out(min(out, media.duration))
+        project.set_out(media.duration * frac)
         needs.append(project.estimate()["quality_bytes"])
-    print("\nT2b headline for 12/8/4/2s: "
+    print("\nT2b headline for 100/75/50/25% of the clip: "
           + ", ".join(estimator.fmt_size(n) for n in needs))
     if not all(a > b for a, b in zip(needs, needs[1:])):
         failures.append("T2b headline does not shrink with the selection")
@@ -272,6 +278,72 @@ def main():
     print(f"   whole clip at 1 MB -> {poor['label']}")
     if poor["label"] not in ("poor", "fair"):
         failures.append("T3 an underfed budget did not read as poor")
+
+    # --- 3b. the export aims at the SOURCE's quality -----------------------
+    # The source's own bitrate over the whole clip must match the stream's
+    # average, or every per-range reading built on it is off.
+    import av
+    with av.open(path) as probe_c:
+        vstream = probe_c.streams.video[0]
+        stream_avg = int(vstream.bit_rate or 0)
+    if not stream_avg:
+        stream_avg = (media.filesize * 8 / media.duration
+                      - (media.abitrate or 0))
+    whole = media.video_bitrate(0.0, media.duration)
+    print(f"\nT3b source video {estimator.fmt_bitrate(whole)} over the clip "
+          f"vs stream average {estimator.fmt_bitrate(stream_avg)} "
+          f"({len(media.packet_times)} packets)")
+    if not media.packet_times:
+        failures.append("T3b probe built no packet table")
+    if abs(whole - stream_avg) / stream_avg > 0.05:
+        failures.append("T3b whole-clip video bitrate is off the stream average")
+
+    project = Project()
+    project.load(media)
+    project.set_in(media.duration * 0.05)
+    project.set_out(media.duration * 0.55)
+    project.settings.max_width = 0
+    src_range = media.video_bitrate(project.in_point, project.out_point)
+
+    # (a) generous target: the source's quality wins, above the source rate.
+    project.settings.target_mb = 100.0
+    roomy = project.estimate()
+    want = project.export_bitrate()[1]
+    print(f"   range source {estimator.fmt_bitrate(src_range)} -> roomy "
+          f"{estimator.fmt_bitrate(roomy['bitrate'])} "
+          f"({roomy['quality']['label']})")
+    if abs(roomy["bitrate"] - int(want / 1000) * 1000) > 1000:
+        failures.append("T3b roomy target did not export at the source-quality rate")
+    if roomy["bitrate"] <= src_range:
+        failures.append("T3b roomy export is not above the source bitrate")
+    if roomy["bytes"] > project.settings.target_bytes:
+        failures.append("T3b roomy export exceeds the target")
+    if roomy["quality"]["label"] != "excellent":
+        failures.append("T3b roomy export did not read as excellent")
+
+    # (b) tight target: the budget wins, and the size stays under it.
+    project.settings.target_mb = 1.5
+    tight = project.estimate()
+    budget = estimator.bitrate_for_target(
+        project.settings.target_bytes, project.output_duration, 0, False)
+    print(f"   tight 1.5 MB -> {estimator.fmt_bitrate(tight['bitrate'])}, "
+          f"{estimator.fmt_size(tight['bytes'])} "
+          f"({tight['quality']['label']})")
+    if abs(tight["bitrate"] - int(budget / 1000) * 1000) > 1000:
+        failures.append("T3b tight target did not export at the budget")
+    if tight["bytes"] > project.settings.target_bytes:
+        failures.append("T3b tight export exceeds the target")
+    # (c) and the label drops with it.
+    if tight["quality"]["label"] == "excellent":
+        failures.append("T3b tight export still read as excellent")
+    if tight["quality"]["score"] >= roomy["quality"]["score"]:
+        failures.append("T3b quality score did not drop with the budget")
+
+    # Unknown source bitrate falls back to the fixed transparent rate.
+    w, h, f = project.output_geometry()
+    fallback = estimator.source_quality_bitrate(0, "h264", w, h, f, w, h, f)
+    if abs(fallback - estimator.TRANSPARENT_BPP * w * h * f) > 1:
+        failures.append("T3b unknown source did not fall back to the fixed rate")
 
     # --- 4. export lands on the target -------------------------------------
     project = Project()

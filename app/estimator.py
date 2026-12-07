@@ -4,9 +4,9 @@ One direction: you give a target size, this solves for the video bitrate that
 lands on it (after subtracting audio and container overhead). Two-pass encoding
 then hits that target within about 2%.
 
-Since the size is pinned, the quality question - is that budget enough for the
-selected range? - is answered separately by `quality_for`, which reads
-bits-per-pixel-per-frame.
+The target is a ceiling. Below it, the export aims at the bitrate that keeps
+the source's own quality (`source_quality_bitrate`); `quality_for` then rates
+the chosen bitrate against that.
 """
 
 # Decimal, not binary: upload limits on the web are quoted in decimal MB,
@@ -53,40 +53,86 @@ def size_for_bitrate(video_bps, duration, audio_kbps=0, has_audio=False):
     return int((payload + MUX_FIXED_BYTES) / (1.0 - MUX_OVERHEAD))
 
 
-# Bits per pixel per frame at which H.264 is effectively transparent - the
-# point past which more bitrate buys nothing visible at web sizes.
-TRANSPARENT_BPP = 0.150
+# -- source-quality bitrate ----------------------------------------------------
+# The export aims to keep the SOURCE's quality, so the bitrate it wants is
+# read from how hard the source itself is encoded over the selected range.
 
-# Bits per pixel per frame, and what that generally looks like for H.264.
-# Below ~0.04 bpp blocking and mush are visible on real footage; above ~0.15
-# the picture is essentially transparent at web sizes.
-QUALITY_BANDS = (
-    (0.150, "excellent", "visually lossless at this size"),
-    (0.090, "very good", "clean - safe for detailed footage"),
-    (0.055, "good", "fine for most footage"),
-    (0.035, "fair", "soft on motion or grain"),
-    (0.000, "poor", "shorten the cut or drop the resolution"),
-)
+# Re-encoding headroom over the source rate: a re-encode at 1x the source
+# rate still visibly loses detail (generation loss), 2x keeps it.
+REENCODE_FACTOR = 2.0
+# HEVC / VP9 / AV1 sources pack ~1.5x more quality per bit than the H.264 we
+# write, so matching them needs more headroom.
+EFFICIENT_CODEC_FACTOR = 3.0
+EFFICIENT_CODECS = ("hevc", "h265", "vp9", "av1", "libdav1d", "libaom-av1")
+# Bits needed scale sub-linearly with pixel rate (larger frames compress
+# better per pixel), so a downscale or crop saves less than its pixel ratio.
+PIXEL_RATE_EXPONENT = 0.75
+# Sanity ceiling in bits per pixel per frame of the OUTPUT: past this H.264
+# gains nothing visible. Stops ProRes / intra-only sources asking for 100s
+# of Mb/s.
+MAX_BPP = 0.50
+# Fallback when the source bitrate is unknown: bits per pixel per frame at
+# which H.264 is effectively transparent at web sizes.
+TRANSPARENT_BPP = 0.150
 
 
 def bits_per_pixel(video_bps, width, height, fps):
-    """Bitrate normalised by frame size and rate - the real quality signal."""
+    """Bitrate normalised by frame size and rate."""
     pixels_per_sec = max(1.0, width * height * max(fps, 1.0))
     return video_bps / pixels_per_sec
 
 
-def quality_for(video_bps, width, height, fps):
-    """How the target budget will actually look. Returns a dict for the UI."""
+def source_quality_bitrate(src_bps, src_codec, src_w, src_h, src_fps,
+                           out_w, out_h, out_fps):
+    """Video bitrate (bits/sec) that keeps the source's quality in the export.
+
+    `src_bps` is the source video bitrate over the selected range (0 if
+    unknown). The output keeps the source fps under a speed change, so speed
+    does not enter here; a crop, downscale or lower fps does, through the
+    pixel-rate ratio.
+    """
+    out_rate = max(1.0, out_w * out_h * max(out_fps, 1.0))
+    if src_bps <= 0:
+        return TRANSPARENT_BPP * out_rate
+
+    codec = (src_codec or "").lower()
+    factor = (EFFICIENT_CODEC_FACTOR if codec in EFFICIENT_CODECS
+              else REENCODE_FACTOR)
+    src_rate = max(1.0, src_w * src_h * max(src_fps, 1.0))
+    ratio = min(1.0, out_rate / src_rate)
+    want = factor * src_bps * ratio ** PIXEL_RATE_EXPONENT
+    return min(want, MAX_BPP * out_rate)
+
+
+# How close the chosen bitrate gets to the source-quality bitrate, as
+# (minimum ratio, label, note). window.py maps the labels to colours.
+QUALITY_BANDS = (
+    (0.98, "excellent", "matches the source"),
+    (0.70, "very good", "very close to the source"),
+    (0.45, "good", "slightly softer than the source"),
+    (0.25, "fair", "visibly softer on motion and detail"),
+    (0.00, "poor", "shorten the cut or drop the resolution"),
+)
+
+
+def quality_for(video_bps, width, height, fps, want_bps=0):
+    """How the chosen bitrate will look against the source. Dict for the UI.
+
+    Rated as a fraction of `want_bps` (the source-quality bitrate); without
+    one, against the fixed transparent rate for this geometry.
+    """
     if video_bps <= 0 or width <= 0 or height <= 0:
         return None
 
     bpp = bits_per_pixel(video_bps, width, height, fps)
+    if want_bps <= 0:
+        want_bps = TRANSPARENT_BPP * width * height * max(fps, 1.0)
+    ratio = video_bps / want_bps
     for threshold, label, note in QUALITY_BANDS:
-        if bpp >= threshold:
+        if ratio >= threshold:
             break
 
-    # Map onto 0-100 for a meter, with 0.15 bpp as "full".
-    score = max(0, min(100, int(bpp / 0.15 * 100)))
+    score = max(0, min(100, int(round(ratio * 100))))
     return {"bpp": bpp, "label": label, "note": note, "score": score}
 
 

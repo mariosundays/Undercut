@@ -213,6 +213,46 @@ class Project:
         stem = os.path.splitext(os.path.basename(self.media.path))[0]
         return os.path.join(folder, f"{stem}_thumb.mp4")
 
+    # -- the bitrate --------------------------------------------------------
+
+    def want_bitrate(self):
+        """Bits/sec that keeps the SOURCE's quality for this selection.
+
+        Read from the source's own bitrate over the selected range, scaled to
+        the output geometry - see estimator.source_quality_bitrate.
+        """
+        if not self.loaded:
+            return 0.0
+        media = self.media
+        width, height, fps = self.output_geometry()
+        return estimator.source_quality_bitrate(
+            media.video_bitrate(self.in_point, self.out_point),
+            media.vcodec, media.width, media.height, media.fps,
+            width, height, fps,
+        )
+
+    def export_bitrate(self):
+        """(bitrate, want_bps): what the encoder is asked for, and why.
+
+        The single source of the export bitrate: estimate() and the encoder
+        both read it, so the panel can never promise a size the encoder was
+        not asked to hit. The max size is a hard ceiling; below it the export
+        aims at the source's quality rather than padding up to the budget.
+        Whole kb/s with a 50 kb/s floor, because that is what ffmpeg gets.
+        """
+        if not self.loaded:
+            return 0, 0.0
+        settings = self.settings
+        # The sped-up length: the budget is spread over the frames actually
+        # written, not the source range read.
+        budget_bps = estimator.bitrate_for_target(
+            settings.target_bytes, self.output_duration,
+            settings.effective_audio_kbps(), self.has_audio(),
+        )
+        want_bps = self.want_bitrate()
+        bitrate = max(50_000, int(min(budget_bps, want_bps) / 1000) * 1000)
+        return bitrate, want_bps
+
     # -- the live readout ---------------------------------------------------
 
     def estimate(self):
@@ -220,13 +260,13 @@ class Project:
 
         Two readings, because they answer different questions:
 
-        `bytes` is the size at the chosen target - always the target, since
-        the bitrate is solved backwards from it.
+        `bytes` is the size the export will come out at - the target when the
+        budget is the limit, smaller when the source needs less.
 
-        `quality_bytes` is the size the selection would take at *visually
-        transparent* quality. That is the number that actually moves as you
-        drag the handles: below the target, the cut fits comfortably; above
-        it, the target is squeezing the footage.
+        `quality_bytes` is the size the selection would take at the source's
+        own quality. That is the number that actually moves as you drag the
+        handles: below the target, the cut fits comfortably; above it, the
+        target is squeezing the footage.
         """
         # Everything below is about the EXPORTED clip, so it works from the
         # sped-up length: at 2x there are half as many frames to encode, and
@@ -244,21 +284,11 @@ class Project:
         audio = self.has_audio()
         width, height, fps = self.output_geometry()
 
-        budget_bps = estimator.bitrate_for_target(
-            settings.target_bytes, duration, akbps, audio
-        )
-
-        # What this selection needs to look transparent at this resolution.
-        want_bps = estimator.TRANSPARENT_BPP * width * height * max(fps, 1.0)
+        # The same call the encoder makes, so the two cannot disagree.
+        bitrate, want_bps = self.export_bitrate()
         quality_bytes = estimator.size_for_bitrate(
             want_bps, duration, akbps, audio
         )
-
-        # The target is a ceiling: a cut that needs less gets a smaller file,
-        # rather than being padded up to the budget. Must match encoder.py -
-        # including its 50 kb/s floor and whole-kb/s rounding, or the panel
-        # promises a size the encoder was never asked to hit.
-        bitrate = max(50_000, int(min(budget_bps, want_bps) / 1000) * 1000)
         size = estimator.size_for_bitrate(bitrate, duration, akbps, audio)
         margin = 0.02 if settings.two_pass else 0.08
 
@@ -268,7 +298,8 @@ class Project:
             "low": int(size * (1 - margin)),
             "high": int(size * (1 + margin)),
             "bitrate": bitrate,
-            "quality": estimator.quality_for(bitrate, width, height, fps),
+            "quality": estimator.quality_for(bitrate, width, height, fps,
+                                             want_bps),
             "quality_bytes": quality_bytes,
             "fits": quality_bytes <= settings.target_bytes,
             # >1 means the target is comfortable; <1 means it is squeezing.

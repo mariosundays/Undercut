@@ -724,8 +724,9 @@ class MainWindow(QMainWindow):
             self.export_btn.setEnabled(False)
             return
 
-        # The headline is what this selection NEEDS at full quality. Unlike
-        # the export size (always the target), this moves as you drag.
+        # The headline is what this selection NEEDS to keep the source's
+        # quality. It moves as you drag; the export size never passes the
+        # target.
         needed = est["quality_bytes"]
         target = self.project.settings.target_bytes
         self.size_label.setText(estimator.fmt_size(needed))

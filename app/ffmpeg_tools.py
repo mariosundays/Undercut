@@ -6,10 +6,12 @@ the same code twice for ~88 MB. Encoding still shells out to ffmpeg.exe, whose
 two-pass rate control the size estimate is calibrated against.
 """
 
+import bisect
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 import av
 
@@ -68,6 +70,13 @@ def _find(name):
 
 FFMPEG = _find("ffmpeg")
 
+# Packet-table limits: past either, the probe keeps only the stream average
+# so a feature-length file does not stall loading.
+MAX_PACKETS = 400_000
+MAX_DEMUX_SECONDS = 2.0
+# Shortest window the per-range bitrate is read over (seconds).
+MIN_RATE_WINDOW = 1.0
+
 
 def available():
     """Whether the app can export. Probing only needs PyAV, which is a hard
@@ -87,7 +96,8 @@ class MediaInfo:
     """Everything the app needs to know about a source file."""
 
     def __init__(self, path, duration, width, height, fps, has_audio,
-                 vcodec, acodec, filesize, abitrate):
+                 vcodec, acodec, filesize, abitrate,
+                 vbitrate=0, packet_times=None, packet_bytes=None):
         self.path = path
         self.duration = duration
         self.width = width
@@ -98,6 +108,46 @@ class MediaInfo:
         self.acodec = acodec
         self.filesize = filesize
         self.abitrate = abitrate
+        # Whole-stream video bitrate (bits/sec), 0 if unknown.
+        self.vbitrate = vbitrate
+        # Sorted video packet start times (s, 0 = first frame) and the
+        # cumulative bytes BEFORE each one, plus the total as a final entry -
+        # so the bytes in packets [i, j) are packet_bytes[j] - packet_bytes[i].
+        # Empty when the demux was skipped or failed.
+        self.packet_times = packet_times if packet_times is not None else []
+        self.packet_bytes = packet_bytes if packet_bytes is not None else []
+
+    def video_bitrate(self, start, end):
+        """Bits/sec of the video stream between `start` and `end` seconds.
+
+        Read from the packet table when there is one; otherwise the stream
+        average, then the file's average minus audio, then 0 (unknown).
+        """
+        times = self.packet_times
+        if times and len(self.packet_bytes) == len(times) + 1:
+            # A very short window is dominated by whichever keyframe falls in
+            # it, so read at least a second around it.
+            span = end - start
+            if span < MIN_RATE_WINDOW:
+                mid = (start + end) / 2
+                start = max(0.0, mid - MIN_RATE_WINDOW / 2)
+                end = start + MIN_RATE_WINDOW
+            i = bisect.bisect_left(times, start)
+            j = bisect.bisect_left(times, end)
+            if j > i and end > start:
+                # Clamp to the last packet's end, so a window running past
+                # the stream is not diluted by time that holds no frames.
+                last_end = times[-1] + 1.0 / max(self.fps or 25.0, 1.0)
+                span = min(end, last_end) - start
+                if span > 0:
+                    return (self.packet_bytes[j] - self.packet_bytes[i]) * 8 / span
+        if self.vbitrate > 0:
+            return float(self.vbitrate)
+        if self.filesize > 0 and self.duration > 0:
+            rest = self.filesize * 8 / self.duration - (self.abitrate or 0)
+            if rest > 0:
+                return float(rest)
+        return 0.0
 
     @property
     def name(self):
@@ -114,6 +164,45 @@ def _is_cover_art(stream):
         return bool(stream.disposition & av.stream.Disposition.attached_pic)
     except (AttributeError, TypeError):
         return False
+
+
+def _packet_table(container, video):
+    """Demux (no decode) the video packets into a time -> bytes table.
+
+    Returns (times, cumulative_bytes, total_bytes), or ([], [], 0) if the
+    file is too big to scan quickly or the demux fails - the caller then
+    falls back to the stream average.
+    """
+    try:
+        tb = video.time_base
+        if not tb:
+            return [], [], 0
+        pairs = []
+        deadline = time.perf_counter() + MAX_DEMUX_SECONDS
+        for packet in container.demux(video):
+            if not packet.size:
+                continue            # the flush packet at the end
+            stamp = packet.pts if packet.pts is not None else packet.dts
+            if stamp is None:
+                continue
+            pairs.append((float(stamp * tb), packet.size))
+            if len(pairs) > MAX_PACKETS or (
+                    len(pairs) % 2000 == 0 and time.perf_counter() > deadline):
+                return [], [], 0
+        if not pairs:
+            return [], [], 0
+        # Presentation order, not decode order (B-frames are stored ahead).
+        pairs.sort()
+        origin = pairs[0][0]        # the trim bar's 0 is the first frame
+        times = [t - origin for t, _ in pairs]
+        cumulative = [0] * (len(pairs) + 1)
+        running = 0
+        for k, (_, size) in enumerate(pairs):
+            running += size
+            cumulative[k + 1] = running
+        return times, cumulative, running
+    except Exception:
+        return [], [], 0
 
 
 def probe(path):
@@ -170,6 +259,16 @@ def probe(path):
             except (ValueError, TypeError):
                 abitrate = 0
 
+        # How hard the source itself is encoded, per range, so the export can
+        # aim to keep that quality rather than a fixed guess.
+        try:
+            vbitrate = int(video.bit_rate or 0)
+        except (ValueError, TypeError):
+            vbitrate = 0
+        times, cumulative, total = _packet_table(container, video)
+        if total and duration > 0:
+            vbitrate = int(total * 8 / duration)
+
         return MediaInfo(
             path=path,
             duration=duration,
@@ -181,6 +280,9 @@ def probe(path):
             acodec=acodec,
             filesize=filesize,
             abitrate=abitrate,
+            vbitrate=vbitrate,
+            packet_times=times,
+            packet_bytes=cumulative,
         )
     except Exception:
         return None

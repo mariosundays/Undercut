@@ -41,9 +41,10 @@ Drag-and-drop a video onto the window works too.
 
 ## How it works
 
-You set a **max size** (11.5 MB by default). The bitrate is solved backwards
-from that target, so the export always lands on it - two-pass encoding gets
-within about 2%.
+You set a **max size** (11.5 MB by default), and the export never goes over
+it. Below that ceiling the export aims to keep the source's quality; when the
+cut needs more than the budget, the bitrate is solved backwards from the
+target and two-pass encoding lands within about 2% of it.
 
 Sizes are **decimal MB** (1 MB = 1,000,000 bytes), because that is what upload
 limits mean. A 12 MB cap is 12,000,000 bytes, and treating it as binary would
@@ -51,8 +52,11 @@ put an 11.5 MB target at 12,058,624 bytes - over the limit.
 
 The panel shows the two numbers as a pair:
 
-- **THIS CUT NEEDS** - what the selection would take to look visually
-  transparent at the chosen resolution. This moves as you drag the handles.
+- **THIS CUT NEEDS** - what the selection would take to keep the source's
+  own quality at the chosen resolution. Undercut reads how many bits the
+  source spends on exactly that range, doubles it (tripled for HEVC, VP9 or
+  AV1 sources) as re-encoding headroom, and scales it to the output size and
+  frame rate. This moves as you drag the handles.
 - **MAX SIZE (TARGET)** - the ceiling you are steering. Drag or scroll the
   number to change it, lock it once you are happy, or save it as a preset.
 
@@ -60,24 +64,25 @@ The panel shows the two numbers as a pair:
 - **amber / red** - it needs more than the budget, so it will be compressed
   (the note says by how much, e.g. "2.6x the 11.50 MB budget")
 
-Underneath, **quality you will get** translates that into plain terms:
+Underneath, **quality you will get** compares the bitrate the export will
+actually use with what the cut needs:
 
-| reading | meaning |
-|---|---|
-| Excellent | visually lossless at this size |
-| Very good | clean, safe for detailed footage |
-| Good | fine for most footage |
-| Fair | soft on motion or grain |
-| Poor | shorten the cut, or drop the resolution |
+| reading | share of what it needs | meaning |
+|---|---|---|
+| Excellent | 98% or more | matches the source |
+| Very good | 70% or more | very close to the source |
+| Good | 45% or more | slightly softer than the source |
+| Fair | 25% or more | visibly softer on motion and detail |
+| Poor | below 25% | shorten the cut, or drop the resolution |
 
-The two levers are **duration** and **resolution**. A 68 s cut at 1344x768
-needs 30 MB (2.6x over, "Good"); trimming to 15 s brings it to 6.7 MB and
-"Excellent". Dropping Max width to 1280 does the same thing without shortening
-the cut.
+The two levers are **duration** and **resolution**. A 4 s 1080p25 cut whose
+source runs at 12.3 Mb/s needs 12.6 MB (24.6 Mb/s): under a 25.7 MB budget it
+exports at 12.6 MB, "Excellent"; squeezed into 3 MB it reads "Poor". Shortening
+the cut or lowering Max width brings what it needs down.
 
 **The target is a ceiling, not a quota.** A cut that needs less than the budget
-exports smaller rather than being padded up to it - an 8.8 s cut needing 3.93 MB
-comes out at 3.94 MB, not 11.5 MB.
+exports smaller rather than being padded up to it - the cut above comes out at
+12.6 MB, not 25.7 MB.
 
 Measured export accuracy: predicted 3.93 MB -> actual 3.94 MB (**0.2% drift**),
 with the output duration matching the selection exactly.

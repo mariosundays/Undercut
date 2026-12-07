@@ -77,18 +77,11 @@ def build_command(project, output_path, pass_num=0, passlog=None):
         filters.append(f"fps={fps}")
     args += ["-vf", ",".join(filters)]
 
-    # The target is a CEILING, not a quota. Spending the whole budget on a
-    # short cut just inflates the file past the point more bitrate buys any
-    # visible quality, so cap at the transparent rate for this geometry.
-    # The sped-up length, matching model.estimate() - the budget has to be
-    # spread over the frames actually written, not the source range read.
-    budget_bps = estimator.bitrate_for_target(
-        settings.target_bytes, project.output_duration,
-        settings.effective_audio_kbps(), audio,
-    )
-    transparent_bps = estimator.TRANSPARENT_BPP * width * height * max(fps, 1.0)
-    bitrate = min(budget_bps, transparent_bps)
-    kbps = max(50, int(bitrate / 1000))
+    # The target is a CEILING, not a quota: the bitrate is the lower of the
+    # budget and what keeps the source's quality. Read from the same method
+    # model.estimate() uses, so the panel's promise and the encode agree.
+    bitrate, _want = project.export_bitrate()
+    kbps = bitrate // 1000
 
     args += [
         "-c:v", "libx264",
